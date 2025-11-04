@@ -1,152 +1,138 @@
-# ---
-# jupyter:
-#   jupytext:
-#     text_representation:
-#       extension: .py
-#       format_name: light
-#       format_version: '1.5'
-#       jupytext_version: 1.14.1
-#   kernelspec:
-#     display_name: Python 3
-#     language: python
-#     name: python3
-# ---
-
-"""
-Poisson SLDS
-============
-"""
-
-# +
-import autograd.numpy as np
-import autograd.numpy.random as npr
-npr.seed(0)
-
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 import matplotlib.pyplot as plt
-# %matplotlib inline
 
-import seaborn as sns
-sns.set_style("white")
-sns.set_context("talk")
+torch.manual_seed(0)
 
-import ssm
-from ssm.util import random_rotation, find_permutation
-# -
+# Set parameters
+T = 1000   # time steps
+K = 5      # discrete states
+D = 2      # latent dims
+N = 100    # observed dims
 
-# Set the parameters of the SLDS
-T = 1000    # number of time bins
-K = 5       # number of discrete states
-D = 2       # number of latent dimensions
-N = 100     # number of observed dimensions
+# ---------
+# Utilities
+# ---------
+def random_rotation(D, theta=None):
+    """Generate a random rotation matrix."""
+    Q, _ = torch.linalg.qr(torch.randn(D, D))
+    if theta is not None:
+        R = torch.tensor([[torch.cos(theta), -torch.sin(theta)],
+                          [torch.sin(theta), torch.cos(theta)]])
+        if D == 2:
+            return R
+    return Q
 
-# +
-# Make an SLDS with the true parameters
-true_slds = ssm.SLDS(N, K, D, emissions="poisson_orthog", emission_kwargs=dict(link="softplus"))
+def softplus(x):  # smooth nonnegativity link
+    return torch.log1p(torch.exp(x))
 
-# Set rotational dynamics
-for k in range(K):
-    true_slds.dynamics.As[k] = .95 * random_rotation(D, theta=(k+1) * np.pi/20)
-    true_slds.dynamics.bs[k] = 3 * npr.randn(D)
-    
-# Set an offset to make the counts larger 
-# true_slds.emissions.ds += 10
+# ------------
+# SLDS Model
+# ------------
+class SLDS(nn.Module):
+    def __init__(self, N, K, D):
+        super().__init__()
+        self.N, self.K, self.D = N, K, D
 
-# Sample data
-z, x, y = true_slds.sample(T)
+        # Dynamics parameters for each discrete state
+        self.As = nn.Parameter(torch.stack([
+            0.95 * random_rotation(D, theta=(k+1)*torch.pi/20) for k in range(K)
+        ]))  # (K, D, D)
+        self.bs = nn.Parameter(torch.randn(K, D) * 3)
 
-# Mask off some data
-mask = npr.rand(T, N) < 0.95
-y_masked = y * mask
-# -
+        # Emission parameters
+        self.Cs = nn.Parameter(torch.randn(K, N, D) / D**0.5)
+        self.ds = nn.Parameter(torch.zeros(K, N))
 
-plt.imshow(y.T, aspect="auto", interpolation="none")
+    def forward_dynamics(self, z, x_prev):
+        """Compute next latent state given z and previous x."""
+        A = self.As[z]
+        b = self.bs[z]
+        return A @ x_prev + b
+
+    def emission_rate(self, z, x):
+        """Compute Poisson rate λ = softplus(Cx + d)."""
+        C = self.Cs[z]
+        d = self.ds[z]
+        rate = softplus(C @ x + d)
+        return rate
+
+    def sample(self, T):
+        """Generate synthetic sequence."""
+        x = torch.zeros(T, self.D)
+        z = torch.zeros(T, dtype=torch.long)
+        y = torch.zeros(T, self.N)
+
+        z[0] = torch.randint(0, self.K, (1,))
+        x[0] = torch.randn(self.D)
+        y[0] = torch.poisson(self.emission_rate(z[0], x[0]))
+
+        for t in range(1, T):
+            z[t] = torch.randint(0, self.K, (1,))  # random switching for now
+            x[t] = self.forward_dynamics(z[t], x[t-1])
+            y[t] = torch.poisson(self.emission_rate(z[t], x[t]))
+
+        return z, x, y
+
+
+# ------------------
+# Generate data
+# ------------------
+true_slds = SLDS(N, K, D)
+z_true, x_true, y_true = true_slds.sample(T)
+
+mask = (torch.rand(T, N) < 0.95)
+y_masked = y_true * mask
+
+plt.imshow(y_true.T, aspect="auto")
 plt.xlabel("time")
 plt.ylabel("neuron")
 plt.colorbar()
+plt.show()
 
-# +
-print("Fitting SLDS with BBVI")
-slds = ssm.SLDS(N, K, D, emissions="poisson_orthog", emission_kwargs=dict(link="softplus"))
-slds.initialize(y_masked, masks=mask)
+# ------------------
+# Variational Inference (simplified BBVI)
+# ------------------
+class VariationalPosterior(nn.Module):
+    """Simple mean-field Gaussian over latent x_t"""
+    def __init__(self, T, D):
+        super().__init__()
+        self.mean = nn.Parameter(torch.randn(T, D))
+        self.logvar = nn.Parameter(torch.zeros(T, D))
 
-q_bbvi_elbos, q_bbvi = slds.fit(y_masked, masks=mask, method="bbvi", 
-                              variational_posterior="tridiag",
-                              initial_variance=1,
-                              num_iters=1000, print_intvl=100, initialize=False)
-q_bbvi_x = q_bbvi.mean[0]
+    def rsample(self):
+        eps = torch.randn_like(self.mean)
+        return self.mean + torch.exp(0.5 * self.logvar) * eps
 
-# Find the permutation that matches the true and inferred states
-slds.permute(find_permutation(z, slds.most_likely_states(q_bbvi_x, y)))
-q_bbvi_z = slds.most_likely_states(q_bbvi_x, y)
+def elbo(slds, q, y, mask):
+    """Compute ELBO (simplified, for demonstration)."""
+    x_samp = q.rsample()
+    log_likelihood = 0.0
+    for t in range(T):
+        z_t = torch.randint(0, slds.K, (1,)).item()
+        rate = slds.emission_rate(z_t, x_samp[t])
+        y_pred = torch.clamp(rate, min=1e-5)
+        ll = torch.sum(mask[t] * (y[t] * torch.log(y_pred) - y_pred))
+        log_likelihood += ll
+    kl = -0.5 * torch.sum(1 + q.logvar - q.mean.pow(2) - q.logvar.exp())
+    return (log_likelihood - kl) / T
 
-# Smooth the observations
-q_bbvi_y = slds.smooth(q_bbvi_x, y)
+# Fit with BBVI
+q = VariationalPosterior(T, D)
+optimizer = torch.optim.Adam(list(q.parameters()) + list(true_slds.parameters()), lr=1e-2)
+elbos = []
 
-# +
-print("Fitting SLDS with Laplace-EM")
-slds = ssm.SLDS(N, K, D, emissions="poisson_orthog", emission_kwargs=dict(link="softplus"))
-slds.initialize(y_masked, masks=mask)
+for i in range(300):
+    optimizer.zero_grad()
+    loss = -elbo(true_slds, q, y_masked, mask)
+    loss.backward()
+    optimizer.step()
+    elbos.append(-loss.item())
+    if i % 50 == 0:
+        print(f"Iter {i}: ELBO={elbos[-1]:.2f}")
 
-q_lem_elbos, q_lem = slds.fit(y_masked, masks=mask, method="laplace_em",
-                              variational_posterior="structured_meanfield",
-                              num_iters=150, initialize=False, alpha=0)
-q_lem_x = q_lem.mean_continuous_states[0]
-
-# Find the permutation that matches the true and inferred states
-slds.permute(find_permutation(z, slds.most_likely_states(q_lem_x, y)))
-q_lem_z = slds.most_likely_states(q_lem_x, y)
-
-# Smooth the data under the variational posterior
-q_lem_y = slds.smooth(q_lem_x, y)
-# -
-
-plt.plot(q_bbvi_elbos, label="BBVI")
-plt.plot(q_lem_elbos[1:], label="Laplace-EM")
+plt.plot(elbos)
 plt.xlabel("Iteration")
 plt.ylabel("ELBO")
-plt.legend()
-
-plt.plot(q_lem_elbos[1:], label="Laplace-EM")
-plt.xlabel("Iteration")
-plt.ylabel("ELBO")
-plt.legend()
-
-# +
-# Plot the true and inferred states
-xlim = (0, 1000)
-
-plt.figure(figsize=(8,4))
-plt.imshow(np.column_stack((z, q_lem_z, q_bbvi_z)).T, aspect="auto")
-plt.plot(xlim, [0.5, 0.5], '-k', lw=2)
-plt.yticks([0, 1, 2], ["$z_{\\mathrm{true}}$", "$z_{\\mathrm{LEM}}$", "$z_{\\mathrm{BBVI}}$"])
-plt.xlim(xlim)
-# -
-
-plt.figure(figsize=(8,4))
-plt.plot(x, '-k')
-plt.plot(q_bbvi_x, '-')
-plt.ylabel("$x$")
-plt.xlim(xlim)
-
-# +
-# Plot the smoothed observations
-lim = max(y.max(), q_bbvi_y.max(), q_lem_y.max())
-plt.figure(figsize=(18,6))
-plt.subplot(131)
-plt.imshow(y.T, aspect="auto", vmin=0, vmax=lim)
-plt.ylabel("neuron")
-plt.xlabel("time")
-plt.title("Data")
-plt.colorbar()
-
-plt.subplot(132)
-plt.imshow(q_lem_y.T, aspect="auto", vmin=0, vmax=lim)
-plt.xlabel("time")
-plt.title("Inferred Rate, Laplace-EM")
-plt.colorbar()
-
-plt.subplot(133)
-plt.imshow(q_bbvi_y.T, aspect="auto", vmin=0, vmax=lim)
-plt.xlabel("time")
-plt.title("Inferred Rate, BBVI")
-plt.colorbar()
+plt.show()
